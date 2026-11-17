@@ -6055,6 +6055,17 @@
       ]
     }
   ],
+  "GB9423": [
+    {
+      "Gb_type": "Identity-based __hash__ escapes to user code",
+      "Context": "{self}.__hash__()",
+      "Explanation": "Dynamo cannot guard an identity-based hash, so its value could go stale.",
+      "Hints": [
+        "Use hash(x) if calling x's own hash implementation is intended.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0319": [
     {
       "Gb_type": "torch.associative_scan: mismatched input/output tree structure",
