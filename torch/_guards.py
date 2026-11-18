@@ -881,6 +881,9 @@ class InvokeSubgraphCache(HopSubgraphCache):
         self.subgraph_reuse_key_cache: dict[
             CodeType, dict[int, InvokeSubgraphReuseEntry]
         ] = defaultdict(dict)
+        # identifier -> autocast states it was traced under in pre-dispatch
+        # tracing, in the order they were first seen.
+        self.autocast_states: dict[str, list[object]] = defaultdict(list)
 
     def add_dynamo_installed_submodule(
         self, fn_code: CodeType, identifier: str
@@ -898,6 +901,17 @@ class InvokeSubgraphCache(HopSubgraphCache):
 
     def add_proxy_dispatch_entry(self, identifier: str, key: Callable) -> None:
         self.proxy_dispatch_cache[identifier] = key
+
+    def get_autocast_variant(self, identifier: str, autocast_state: object) -> str:
+        """Return the identifier to use for a call under this autocast state.
+
+        The first autocast state keeps the identifier, later ones get a suffix.
+        """
+        states = self.autocast_states[identifier]
+        if autocast_state not in states:
+            states.append(autocast_state)
+        index = states.index(autocast_state)
+        return identifier if index == 0 else f"{identifier}_autocast_{index}"
 
     def get_proxy_dispatch_entry(self, identifier: str) -> Callable | None:
         return self.proxy_dispatch_cache.get(identifier, None)

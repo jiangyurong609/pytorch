@@ -5687,6 +5687,73 @@ class GraphModule(torch.nn.Module):
         ep = torch.export.export(M(), (x, y), strict=self.strict)
         self.assertEqual(ep.module()(x, y), M()(x, y))
 
+    def _check_one_call_under_autocast(self, gn, make_autocast, consumer=None):
+        # A call under different autocast state must not reuse the result or
+        # the traced subgraph of the other call, in either call order, also
+        # when the program is decomposed again.
+        consumer = consumer or (lambda y, x: y)
+
+        class InsideFirst(torch.nn.Module):
+            def forward(self, x):
+                with make_autocast():
+                    a = gn(x)
+                return a, consumer(gn(x), x)
+
+        class InsideSecond(torch.nn.Module):
+            def forward(self, x):
+                a = consumer(gn(x), x)
+                with make_autocast():
+                    b = gn(x)
+                return a, b
+
+        x = torch.randn(4, 4)
+        for M in (InsideFirst, InsideSecond):
+            with self.subTest(M.__name__):
+                expected = M()(x)
+                ep = torch.export.export(M(), (x,), strict=self.strict)
+                decomposed = ep.run_decompositions()
+                for program in (ep, decomposed, decomposed.run_decompositions()):
+                    self.assertEqual(
+                        [
+                            o.meta["val"].dtype
+                            for o in program.graph.output_node().args[0]
+                        ],
+                        [o.dtype for o in expected],
+                    )
+                    self.assertEqual(program.module()(x), expected)
+
+    def test_autocast_around_one_call(self):
+        @nested_compile_region
+        def gn(x):
+            return x.mm(x)
+
+        self._check_one_call_under_autocast(
+            gn, lambda: torch.autocast("cpu", dtype=torch.bfloat16)
+        )
+
+    def test_autocast_around_one_call_dtype_checked(self):
+        # The call outside the block feeds an op that requires matching dtypes.
+        @nested_compile_region
+        def gn(x):
+            return x.mm(x)
+
+        self._check_one_call_under_autocast(
+            gn,
+            lambda: torch.autocast("cpu", dtype=torch.bfloat16),
+            lambda y, x: torch.nn.functional.scaled_dot_product_attention(y, x, x),
+        )
+
+    def test_autocast_dtype_while_disabled(self):
+        # The bare autocast takes its dtype from the outer one, even a disabled one.
+        @nested_compile_region
+        def gn(x):
+            with torch.autocast("cpu"):
+                return x.mm(x)
+
+        self._check_one_call_under_autocast(
+            gn, lambda: torch.autocast("cpu", dtype=torch.float16, enabled=False)
+        )
+
 
 class NegativeTesting(TestCase):
     hw_classification = HardwareClassification.GENERIC

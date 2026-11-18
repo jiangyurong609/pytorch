@@ -33,6 +33,7 @@ from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._ops import HigherOrderOperator
 from torch._subclasses.functional_tensor import disable_functional_mode
+from torch.amp.autocast_mode import _autocast_state
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
@@ -1324,9 +1325,17 @@ def _(subgraph, identifier, *operands):
 
 @invoke_subgraph.py_impl(ProxyTorchDispatchMode)
 def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
+    invoke_subgraph_cache = get_invoke_subgraph_cache()
+    if invoke_subgraph_cache and proxy_mode.pre_dispatch:
+        # Pre-dispatch tracing enters autocast blocks, so the traced subgraph and
+        # its outputs depend on the autocast state. A separate identifier per
+        # state keeps the calls apart in every cache keyed on the identifier.
+        identifier = invoke_subgraph_cache.get_autocast_variant(
+            identifier, _autocast_state()
+        )
+
     # Check if we have already traced the subgraph.
     graph = None
-    invoke_subgraph_cache = get_invoke_subgraph_cache()
     if invoke_subgraph_cache:
         graph = invoke_subgraph_cache.get_proxy_dispatch_entry(identifier)
 
