@@ -31,6 +31,7 @@ import torch
 # imported module.
 import torch._dynamo._trace_wrapped_higher_order_op
 import torch.export.exported_program as ep
+from torch._dynamo.utils import get_unique_name_wrt
 from torch._export.non_strict_utils import _enable_graph_inputs_of_type_nn_module
 from torch._export.verifier import load_verifier
 from torch._export.wrappers import _is_allowed_in_pre_dispatch_graph
@@ -863,6 +864,11 @@ def _same_value(a: Any, b: Any) -> bool:
         )
     if isinstance(a, (list, tuple)):
         return len(a) == len(b) and all(map(_same_value, a, b))
+    if isinstance(a, (set, frozenset)):
+        return len(a) == len(b) and all(any(_same_value(x, y) for y in b) for x in a)
+    # JSON loads NaN back as NaN, which does not equal itself.
+    if isinstance(a, float) and math.isnan(a):
+        return math.isnan(b)
     return a == b
 
 
@@ -3502,16 +3508,20 @@ class GraphModuleDeserializer(metaclass=Final):
         _check_operator_inputs(where, flat_inputs, args)
         func = _find_flat_apply_func(func_name, in_spec, args)
         specs = {"func_spec": func_to_graphable(func)[1], "in_spec": in_spec}
+        # module() adds parameters, buffers and constants as attributes after
+        # load, under the first part of their names.
+        state_names = {
+            input_spec.target.split(".")[0]
+            for input_spec in self.signature.input_specs
+            if input_spec.target is not None
+        }
         spec_nodes = []
         for suffix, spec in specs.items():
-            attr_name = f"{serialized_node.name}_{suffix}"
-            # A repeated name would let a later node replace specs that were
-            # already checked.
-            if hasattr(self.module, attr_name):
-                raise SerializeError(
-                    f"{where} needs the attribute name {attr_name}, which another "
-                    "node already uses"
-                )
+            # A unique name also keeps a node with a repeated name from
+            # replacing the specs of another node, which were already checked.
+            attr_name = get_unique_name_wrt(
+                f"{serialized_node.name}_{suffix}", dir(self.module), state_names
+            )
             setattr(self.module, attr_name, spec)
             spec_nodes.append(
                 self.graph.create_node("get_attr", attr_name, name=attr_name)

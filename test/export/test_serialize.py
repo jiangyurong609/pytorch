@@ -3144,24 +3144,55 @@ class TestPredispatchSerialization(TestCase):
                 x = torch.randn(4)
                 self.assertEqual(torch.export.load(buffer).module()(x), x * 2)
 
-        with self.subTest("int enum in a dict context of a registered type"):
-            # It would load back as a plain int inside the dict.
+        with self.subTest("int enum in a dict or set context of a registered type"):
+            # It would load back as a plain int inside the dict or set.
             flag = enum.IntEnum("Flag", {"A": 1}).A
+            for context in ({"k": flag}, {flag}, frozenset({flag})):
+                kind = type(context)
+                # JSON has no sets, so a set context needs its own encoder.
+                encoder = (
+                    {}
+                    if kind is dict
+                    else dict(to_dumpable_context=list, from_dumpable_context=kind)
+                )
 
-            class Holder:
+                class Holder:
+                    def __init__(self, x):
+                        self.x = x
+
+                pytree.register_pytree_node(
+                    Holder,
+                    lambda holder, context=context: ([holder.x], context),
+                    lambda xs, context: Holder(xs[0]),
+                    serialized_type_name=f"flat_apply_test.Holder_{kind.__name__}",
+                    **encoder,
+                )
+                self.addCleanup(pytree._deregister_pytree_node, Holder)
+                ep = wrapped(Holder, lambda holder: holder.x)
+                with (
+                    self.subTest(context=kind.__name__),
+                    self.assertRaisesRegex(SerializeError, "load back different"),
+                ):
+                    torch.export.save(ep, io.BytesIO())
+
+        with self.subTest("NaN in the context of a registered type"):
+            # NaN does not equal itself, but it loads back as NaN, so it saves.
+            class Nan:
                 def __init__(self, x):
                     self.x = x
 
             pytree.register_pytree_node(
-                Holder,
-                lambda holder: ([holder.x], {"k": flag}),
-                lambda xs, context: Holder(xs[0]),
-                serialized_type_name="flat_apply_test.Holder",
+                Nan,
+                lambda nan: ([nan.x], math.nan),
+                lambda xs, context: Nan(xs[0]),
+                serialized_type_name="flat_apply_test.Nan",
             )
-            self.addCleanup(pytree._deregister_pytree_node, Holder)
-            ep = wrapped(Holder, lambda holder: holder.x)
-            with self.assertRaisesRegex(SerializeError, "load back different"):
-                torch.export.save(ep, io.BytesIO())
+            self.addCleanup(pytree._deregister_pytree_node, Nan)
+            ep, buffer = wrapped(Nan, lambda nan: nan.x), io.BytesIO()
+            torch.export.save(ep, buffer)
+            buffer.seek(0)
+            x = torch.randn(4)
+            self.assertEqual(torch.export.load(buffer).module()(x), x * 2)
 
     def test_predispatch_flat_apply_save_load_by_name(self):
         Scale = self._scale_function()
@@ -3240,8 +3271,12 @@ class TestPredispatchSerialization(TestCase):
         for qualname, function in functions.items():
             function.__module__, function.__qualname__ = module.__name__, qualname
         x = torch.randn(4)
-        programs = ((Bar(), x * 2 + 1, 1), (Qux(), x * 4, 1), (Baz(), x * 2 + 1, 1))
-        for m, expected, calls in (*programs, (Results(), x * 2, 2)):
+        for m, expected, calls in (
+            (Bar(), x * 2 + 1, 1),
+            (Qux(), x * 4, 1),
+            (Baz(), x * 2 + 1, 1),
+            (Results(), x * 2, 2),
+        ):
             with self.subTest(module=type(m).__name__):
                 ep, buffer = export(m, (x,), strict=False), io.BytesIO()
                 torch.export.save(ep, buffer)
@@ -3513,6 +3548,11 @@ class TestPredispatchSerialization(TestCase):
         "dict": (_set_last_input(arg=_DICT_WITH_OP), "of kind as_string_to_argument"),
         # Export passes an enum value as a custom object.
         "custom_obj": (_set_last_input(arg=_CUSTOM_OBJ), "enum values and other"),
+        # The helper gets its autograd class by name, as its first flat input.
+        "class_name_not_str": (
+            lambda node: node["inputs"][2].update(arg={"as_int": 5}),
+            "5 is not a torch.autograd.Function",
+        ),
         "keyword": (
             _set_last_input(arg={"as_int": 0}, kind=ArgumentKind.KEYWORD),
             "keyword input",
@@ -3526,9 +3566,9 @@ class TestPredispatchSerialization(TestCase):
         with self.assertRaisesRegex(SerializeError, reason):
             self._load_changed(self._index_in_vmap_artifact(), change)
 
-    def test_predispatch_flat_apply_load_rejects_repeated_name(self):
-        # The copy gets its own output, so only its repeated name is wrong. Its
-        # specs would replace those of the first node, which were checked.
+    def test_predispatch_flat_apply_load_keeps_specs_of_repeated_name(self):
+        # The copy gets its own output and repeats only the node name. Its specs
+        # must not replace those of the first node, which were checked.
         artifact = self._index_in_vmap_artifact()
         program = json.loads(artifact.exported_program)
         graph = program["graph_module"]["graph"]
@@ -3537,8 +3577,37 @@ class TestPredispatchSerialization(TestCase):
         graph["tensor_values"]["copy"] = graph["tensor_values"][output["name"]]
         output["name"] = "copy"
         graph["nodes"].append(node)
-        with self.assertRaisesRegex(SerializeError, "which another node already uses"):
-            self._load_exported_program(artifact, json.dumps(program).encode())
+        loaded = self._load_exported_program(artifact, json.dumps(program).encode())
+        nodes = loaded.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.flat_apply
+        )
+        self.assertEqual(len({arg.target for n in nodes for arg in n.args[:2]}), 4)
+
+    def test_predispatch_flat_apply_spec_names_avoid_state(self):
+        # module() adds parameters, buffers and constants as attributes after
+        # load, so the specs must not take the names they will have.
+        Scale = self._scale_function()
+        module = self._import_test_module(Scale=Scale)
+        Scale.__module__, Scale.__qualname__ = module.__name__, "Scale"
+
+        class Clash(torch.nn.Module):
+            def __init__(self, make):
+                super().__init__()
+                self.flat_apply_func_spec = make(torch.ones(4))
+                self.flat_apply_in_spec = make(torch.ones(4))
+
+            def forward(self, x):
+                return (
+                    Scale.apply(x) + self.flat_apply_func_spec + self.flat_apply_in_spec
+                )
+
+        x = torch.randn(4)
+        for make in (torch.nn.Buffer, torch.nn.Parameter, torch.clone):
+            with self.subTest(state=make.__name__):
+                ep, buffer = export(Clash(make), (x,), strict=False), io.BytesIO()
+                torch.export.save(ep, buffer)
+                buffer.seek(0)
+                self.assertEqual(torch.export.load(buffer).module()(x), x * 2 + 2)
 
     _OTHER_INPUTS_IN_GRAPH = {
         "keyword": (
