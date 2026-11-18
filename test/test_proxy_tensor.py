@@ -223,7 +223,7 @@ def forward(self, a_1):
         # Strict export traces _enter_autocast from a Dynamo graph, which has no
         # finally block to exit it when the traced code raises.
         def raise_in_open_autocast():
-            torch.amp.autocast_mode._enter_autocast("cpu", torch.float16, True, None)
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
             raise RuntimeError("error inside autocast")
 
         def alone(x):
@@ -246,18 +246,23 @@ def forward(self, a_1):
         before = _snapshot_autocast_state()
         self.addCleanup(_restore_autocast_state, before)
 
-        for f, error, message in (
-            (alone, RuntimeError, "error inside autocast"),
-            (inside_with, RuntimeError, "error inside autocast"),
-            (two_open, RuntimeError, "error inside autocast"),
-            (exit_out_of_order, AssertionError, "must exit the latest"),
-        ):
-            with self.subTest(f.__name__):
-                with self.assertRaisesRegex(error, message):
-                    make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(
-                        torch.randn(2)
-                    )
-                self.assertEqual(_snapshot_autocast_state(), before)
+        # Start from a dtype other than the CPU default, with autocast on and off,
+        # so that a cleanup that resets the enabled flag or the dtype fails.
+        for enabled in (True, False):
+            with torch.autocast("cpu", dtype=torch.float16, enabled=enabled):
+                start = _snapshot_autocast_state()
+                for f, error, message in (
+                    (alone, RuntimeError, "error inside autocast"),
+                    (inside_with, RuntimeError, "error inside autocast"),
+                    (two_open, RuntimeError, "error inside autocast"),
+                    (exit_out_of_order, AssertionError, "must exit the latest"),
+                ):
+                    with self.subTest(f.__name__, enabled=enabled):
+                        with self.assertRaisesRegex(error, message):
+                            make_fx(
+                                f, pre_dispatch=True, tracing_mode=self.tracing_mode
+                            )(torch.randn(2))
+                        self.assertEqual(_snapshot_autocast_state(), start)
 
     @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "Cond requires dynamo")
     def test_pre_dispatch_autocast_across_cond(self):
@@ -289,8 +294,12 @@ def forward(self, a_1):
             inner.append(make_fx(g, pre_dispatch=True)(torch.randn(2, 2)))
             return x + 1
 
-        make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(torch.randn(2, 2))
+        outer = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(
+            torch.randn(2, 2)
+        )
         self.assertEqual(inner[0](torch.randn(2, 2)).dtype, torch.bfloat16)
+        autocast_fns = (torch.amp._enter_autocast, torch.amp._exit_autocast)
+        self.assertFalse(any(n.target in autocast_fns for n in outer.graph.nodes))
 
     def test_make_fx_simple(self):
         def f(x):
